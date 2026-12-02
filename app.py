@@ -7,6 +7,10 @@ from database.connection import init_db
 from services import company_service as cs
 from services import financial_service as fs
 from services import statement_service as ss
+from services import projection_service as ps
+from services import projection_analysis as pa
+from services import risk_service as rs
+from services import review_service as rv
 from seed_demo_data import seed
 import charts
 
@@ -19,7 +23,7 @@ st.caption(
     "Fictional data only · Not affiliated with Bank Syariah Indonesia"
 )
 
-page = st.sidebar.radio("Menu", ["Dashboard", "New application", "Saved applications", "Financial statements"])
+page = st.sidebar.radio("Menu", ["Dashboard", "New application", "Saved applications", "Financial statements", "Projections", "Risk review"])
 
 if not ss.list_companies():
     st.sidebar.divider()
@@ -317,11 +321,239 @@ def financial_statements_page():
     st.caption("Decision support only. Coverage is an indicator for the financing officer, not an approval.")
 
 
+SEVERITY_DISPLAY = {  # status shown with an icon and a word, never color alone
+    "high": (st.error, ":material/error:", "High"),
+    "caution": (st.warning, ":material/warning:", "Caution"),
+    "info": (st.info, ":material/info:", "Note"),
+}
+
+
+def projections_page():
+    st.header("Projection assessment")
+    company_id = pick_company("proj_company")
+    if company_id is None:
+        return
+    statements = ss.list_statements(company_id)
+    projections = ps.list_projections(company_id)
+    base = pa.historical_baseline(statements)
+    last_actual = base["last_year"] if base else None
+
+    # ---- Historical benchmark ----
+    if base:
+        b1, b2, b3 = st.columns(3)
+        b1.metric(f"Historical revenue growth ({base['first_year']}–{base['last_year']})",
+                  f"{base['cagr']:.1%} / year" if base["cagr"] is not None else "n/a",
+                  help=base["cagr_note"] or "Compound annual growth rate of actual revenue", border=True)
+        b2.metric("Average net margin", f"{base['avg_margin']:.1%}" if base["avg_margin"] is not None else "n/a",
+                  border=True)
+        b3.metric("Historical margin range",
+                  f"{base['min_margin']:.1%} – {base['max_margin']:.1%}" if base["max_margin"] is not None else "n/a",
+                  border=True)
+    else:
+        st.warning("No actual financial statements yet, so projections can't be compared with history. "
+                   "Add them under 'Financial statements' first.")
+
+    # ---- Entry form ----
+    with st.expander("Add or update a projected year", expanded=not projections):
+        with st.form("projection_form"):
+            default_year = (last_actual or date.today().year) + 1 + len(projections)
+            year = st.number_input("Year *", min_value=1990, max_value=2100, value=default_year, step=1)
+            c1, c2, c3 = st.columns(3)
+            revenue = c1.number_input("Projected revenue *", value=None, step=10_000_000)
+            expenses = c2.number_input("Projected total expenses", value=None, step=10_000_000)
+            net_profit = c3.number_input("Projected net profit *", value=None, step=10_000_000)
+            assumptions = st.text_area("Key assumptions stated by the company",
+                                       placeholder="e.g. New supply contract with a minimarket chain")
+            if st.form_submit_button("Save projection", type="primary"):
+                data = {"year": int(year), "revenue": None if revenue is None else int(revenue),
+                        "expenses": None if expenses is None else int(expenses),
+                        "net_profit": None if net_profit is None else int(net_profit),
+                        "assumptions": assumptions}
+                errors = ps.validate_projection(data, last_actual)
+                if errors:
+                    for e in errors:
+                        st.error(e)
+                else:
+                    ps.save_projection(company_id, data, last_actual)
+                    st.rerun()
+
+    if not projections:
+        return
+
+    # ---- Projection table ----
+    st.subheader("Submitted projections")
+    prev_rev = base["last_revenue"] if base else None
+    rows = []
+    for p in projections:
+        growth = f"{(p['revenue'] - prev_rev) / prev_rev:+.1%}" if prev_rev else "n/a"
+        margin = f"{p['net_profit'] / p['revenue']:.1%}" if p["revenue"] else "n/a"
+        rows.append({"Year": str(p["year"]), "Revenue": cs.format_idr(p["revenue"]),
+                     "Growth vs prior year": growth, "Expenses": cs.format_idr(p["expenses"]),
+                     "Net profit": cs.format_idr(p["net_profit"]), "Net margin": margin,
+                     "Company's assumption": p["assumptions"] or "—"})
+        prev_rev = p["revenue"]
+    st.dataframe(rows, hide_index=True, width="stretch")
+    with st.popover("Delete a projected year"):
+        y = st.selectbox("Year", [p["year"] for p in projections])
+        if st.button("Delete", type="secondary"):
+            ps.delete_projection(company_id, y)
+            st.rerun()
+
+    # ---- Assumption checks ----
+    st.subheader("Assumption checks")
+    flags = pa.assess_projections(statements, projections)
+    if not flags:
+        st.success("No projection exceeded the rule thresholds. This does not mean the projection is "
+                   "achievable; it means nothing unusual was detected against the company's own history.",
+                   icon=":material/check_circle:")
+    order = {"high": 0, "caution": 1, "info": 2}
+    for f in sorted(flags, key=lambda f: (order[f.severity], f.year or 0)):
+        show, icon, word = SEVERITY_DISPLAY[f.severity]
+        show(f"**{word}:** {f.message}", icon=icon)
+    with st.expander("Rules used for these checks"):
+        for name, text in pa.RULES:
+            st.markdown(f"- **{name}:** {text}")
+        st.caption("Thresholds are simple review prompts set for this prototype, not a validated credit-risk model.")
+
+    # ---- Scenarios ----
+    st.subheader("Scenarios")
+    scenarios = pa.build_scenarios(statements, projections)
+    labels = {k: v[0] for k, v in pa.SCENARIO_INFO.items()}
+    apps = ss.list_company_applications(company_id)
+    app = apps[-1] if apps else None
+    ob = fs.annual_obligation(app["requested_amount"], app["tenor_months"], app["akad"],
+                              app["expected_margin_pct"]) if app else None
+    mode = "dark" if st.context.theme.type == "dark" else "light"
+    st.plotly_chart(charts.scenario_profit_chart(statements, scenarios, labels,
+                                                 ob.value if ob and ob.available else None, mode),
+                    width="stretch", config={"displayModeBar": False})
+
+    table = []
+    for name, rows_ in scenarios.items():
+        for r in rows_:
+            row = {"Scenario": labels[name], "Year": str(r["year"]),
+                   "Revenue": cs.format_idr_short(r["revenue"]),
+                   "Net profit": cs.format_idr_short(r["net_profit"])}
+            if ob and ob.available:
+                cov = fs.repayment_coverage(round(r["net_profit"]), ob)
+                row["Repayment coverage"] = f"{cov.value:.2f}x" if cov.available else f"n/a — {cov.note}"
+            if app and app["akad"] in cs.PROFIT_SHARING_AKAD:
+                share = pa.bank_profit_share(r["net_profit"], app["bank_nisbah_pct"])
+                row[f"Bank profit share ({app['bank_nisbah_pct']:.0f}% nisbah)"] = cs.format_idr_short(share)
+            table.append(row)
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    for name, (label, desc) in pa.SCENARIO_INFO.items():
+        if name in scenarios:
+            st.markdown(f"- **{label}:** {desc}")
+    if "base" not in scenarios:
+        st.caption("Base and pessimistic scenarios need at least one year of actual figures with revenue.")
+    if app:
+        if app["akad"] in cs.PROFIT_SHARING_AKAD:
+            st.info(f"Application #{app['id']} is **{app['akad']}**: the bank's return is a share of actual profit, "
+                    "so it rises and falls with these scenarios. A loss year pays the bank no profit share"
+                    + (", and under Mudharabah the capital loss is borne by the bank." if app["akad"] == "Mudharabah" else "."),
+                    icon=":material/handshake:")
+        else:
+            st.info(f"Application #{app['id']} is **{app['akad']}**: the payment schedule is fixed, so what matters "
+                    "is whether profit stays above the obligation line in every scenario.",
+                    icon=":material/receipt_long:")
+    st.caption("Decision support only. Scenarios are mechanical what-ifs based on the company's own history, not forecasts.")
+
+
+DECISION_ICONS = {"Accepted": ":material/task_alt:", "Needs follow-up": ":material/pending_actions:",
+                  "Dismissed": ":material/do_not_disturb_on:"}
+
+
+def risk_review_page():
+    st.header("Risk review")
+    apps = rv.list_applications_with_company()
+    if not apps:
+        st.info("No applications yet. Create one first, or load the demo data from the sidebar.")
+        return
+    labels = {f"#{a['id']} · {a['company_name']} · {a['akad']} · {cs.format_idr_short(a['requested_amount'])}": a
+              for a in apps}
+    app = labels[st.selectbox("Financing application", list(labels), key="risk_app")]
+    reviewer = st.text_input("Reviewer name (recorded with every decision)", key="reviewer_name",
+                             placeholder="e.g. Officer A. Rahman (fictional)")
+
+    company = {"name": app["company_name"], "business_description": app["business_description"]}
+    flags = rs.build_risk_flags(company, app, ss.list_statements(app["company_id"]),
+                                ps.list_projections(app["company_id"]))
+    reviews = rv.latest_reviews(app["id"])
+    counts = rs.severity_counts(flags)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("High", counts["high"], border=True)
+    c2.metric("Caution", counts["caution"], border=True)
+    c3.metric("Note", counts["info"], border=True)
+    reviewed = sum(1 for f in flags if f.key in reviews)
+    c4.metric("Reviewed by officer", f"{reviewed} / {len(flags)}", border=True)
+    st.caption("Flags are review prompts from transparent rules, not a credit score. "
+               "They do not approve or reject the application.")
+
+    if not flags:
+        st.success("No rule was triggered. The officer should still review the full case.",
+                   icon=":material/check_circle:")
+
+    order = {"high": 0, "caution": 1, "info": 2}
+    for category in rs.CATEGORIES:
+        group = sorted([f for f in flags if f.category == category], key=lambda f: order[f.severity])
+        if not group:
+            continue
+        st.subheader(category)
+        if category == "Contract / Shariah review":
+            st.caption("This tool does not determine Shariah compliance. These items are referred to "
+                       "qualified Shariah personnel.")
+        for f in group:
+            _, icon, word = SEVERITY_DISPLAY[f.severity]
+            with st.container(border=True):
+                st.markdown(f"{icon} **{word} · {f.title}**")
+                st.write(f.evidence)
+                st.caption(f"Rule: {f.rule}")
+                r = reviews.get(f.key)
+                if r:
+                    st.markdown(f"{DECISION_ICONS[r['decision']]} **{r['decision']}** by {r['reviewer']} "
+                                f"({r['created_at']}): {r['reason']}")
+                    if r["evidence"] != f.evidence:
+                        st.warning("The figures behind this flag have changed since it was reviewed.",
+                                   icon=":material/update:")
+                with st.expander("Review this flag" if not r else "Update review"):
+                    with st.form(f"review_{app['id']}_{f.key}"):
+                        decision = st.radio("Decision", rv.DECISIONS, horizontal=True, key=f"d_{f.key}")
+                        reason = st.text_area("Reason *", key=f"r_{f.key}",
+                                              placeholder="e.g. Confirmed signed contract with buyer; growth assumption plausible.")
+                        if st.form_submit_button("Save review"):
+                            errors = rv.validate_review(decision, reason, reviewer)
+                            if errors:
+                                for e in errors:
+                                    st.error(e)
+                            else:
+                                rv.save_review(app["id"], f, decision, reason, reviewer)
+                                st.rerun()
+
+    with st.expander("Rule thresholds"):
+        for name, text in rs.THRESHOLD_TEXT:
+            st.markdown(f"- **{name}:** {text}")
+    with st.expander("Audit trail: every review decision for this application"):
+        hist = rv.review_history(app["id"])
+        if hist.empty:
+            st.caption("No decisions recorded yet.")
+        else:
+            st.dataframe(hist, hide_index=True, width="stretch")
+    st.caption("Prototype limitation: reviewer names are typed, not authenticated. A real system would "
+               "use the bank's user accounts and role-based access.")
+
+
 if page == "Dashboard":
     dashboard_page()
 elif page == "New application":
     new_application_page()
 elif page == "Saved applications":
     saved_applications_page()
-else:
+elif page == "Financial statements":
     financial_statements_page()
+elif page == "Projections":
+    projections_page()
+else:
+    risk_review_page()

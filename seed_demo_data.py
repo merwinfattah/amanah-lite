@@ -7,6 +7,7 @@ from contextlib import closing
 
 from database.connection import get_connection, init_db
 from services.company_service import create_application
+from services.projection_service import save_projection
 from services.statement_service import save_statement
 
 DEMO = [
@@ -28,6 +29,12 @@ DEMO = [
             dict(year=2025, revenue=2_600_000_000, cogs=1_650_000_000, operating_expenses=560_000_000, net_profit=300_000_000,
                  current_assets=780_000_000, current_liabilities=380_000_000, total_assets=1_800_000_000, total_liabilities=560_000_000, equity=1_240_000_000),
         ],
+        "projections": [  # realistic: continues its own trend
+            dict(year=2026, revenue=2_900_000_000, expenses=2_550_000_000, net_profit=330_000_000,
+                 assumptions="Two new retail clients already signed; one extra truck."),
+            dict(year=2027, revenue=3_200_000_000, expenses=2_810_000_000, net_profit=360_000_000,
+                 assumptions="Organic growth in line with previous years."),
+        ],
     },
     {   # Weak liquidity and high leverage, falling margins
         "application": {
@@ -47,6 +54,12 @@ DEMO = [
             dict(year=2025, revenue=3_900_000_000, cogs=3_150_000_000, operating_expenses=740_000_000, net_profit=10_000_000,
                  current_assets=880_000_000, current_liabilities=1_200_000_000, total_assets=2_650_000_000, total_liabilities=1_950_000_000, equity=700_000_000),
         ],
+        "projections": [  # aggressive turnaround story
+            dict(year=2026, revenue=5_300_000_000, expenses=4_700_000_000, net_profit=480_000_000,
+                 assumptions="New minimarket chain contract adds about Rp 1,4 M of sales."),
+            dict(year=2027, revenue=6_200_000_000, expenses=5_600_000_000, net_profit=520_000_000,
+                 assumptions="Contract expands to two more provinces."),
+        ],
     },
     {   # Small, short history: only 2 years; projections (Day 4) will be aggressive
         "application": {
@@ -63,6 +76,12 @@ DEMO = [
                  current_assets=140_000_000, current_liabilities=90_000_000, total_assets=480_000_000, total_liabilities=180_000_000, equity=300_000_000),
             dict(year=2025, revenue=610_000_000, cogs=350_000_000, operating_expenses=170_000_000, net_profit=70_000_000,
                  current_assets=170_000_000, current_liabilities=100_000_000, total_assets=530_000_000, total_liabilities=160_000_000, equity=370_000_000),
+        ],
+        "projections": [  # very aggressive: capacity triples
+            dict(year=2026, revenue=1_500_000_000, expenses=1_150_000_000, net_profit=300_000_000,
+                 assumptions="Leased greenhouse triples capacity; all output sold to existing restaurant buyers."),
+            dict(year=2027, revenue=1_900_000_000, expenses=1_450_000_000, net_profit=380_000_000,
+                 assumptions="Add hotel buyers in Bandung."),
         ],
     },
 ]
@@ -82,6 +101,9 @@ def seed(db_path=None) -> bool:
             ).fetchone()[0]
         for s in item["statements"]:
             save_statement(company_id, s, db_path=db_path)
+        last_actual = max(s["year"] for s in item["statements"])
+        for p in item["projections"]:
+            save_projection(company_id, p, last_actual, db_path=db_path)
     return True
 
 

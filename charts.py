@@ -100,3 +100,58 @@ def ratio_trend_chart(statements: list[dict], metric_key: str, mode: str = "ligh
     fig.update_layout(showlegend=False)
     fig.update_yaxes(rangemode="tozero")  # start at zero so small changes aren't exaggerated
     return fig
+
+
+SCENARIO_STYLE = {   # fixed order: actual = slot 1, then one slot per scenario
+    "actual": (0, "solid"), "optimistic": (1, "dash"), "base": (2, "dash"), "pessimistic": (3, "dot"),
+}
+PALETTE["light"]["series"].append("#f2a600")
+PALETTE["dark"]["series"].append("#d28e05")
+
+
+def scenario_profit_chart(statements: list[dict], scenarios: dict, labels: dict,
+                          obligation: float | None = None, mode: str = "light") -> go.Figure:
+    """Net profit: actual history, then one line per scenario branching from the last actual year.
+    A dotted reference line shows the estimated annual obligation to the bank."""
+    p = PALETTE[mode]
+    actual = sorted(statements, key=lambda s: s["year"])
+    fig = go.Figure()
+
+    def add(name, label, years, values):
+        slot, dash = SCENARIO_STYLE[name]
+        color = p["series"][slot]
+        fig.add_scatter(
+            x=years, y=[v / MILLION for v in values], name=label, mode="lines+markers+text",
+            line=dict(color=color, width=2, dash=dash),
+            marker=dict(size=8, color=color),
+            # Direct label on the last point only, so identity doesn't depend on color.
+            text=([label] + [""] * (len(years) - 1)) if name == "actual"
+                 else ([""] * (len(years) - 1) + [label.split(" — ")[0]]),
+            textposition="top center" if name == "actual" else "middle right",
+            cliponaxis=False,
+            textfont=dict(color=p["text"], size=11),
+            customdata=[_idr(v) for v in values],
+            hovertemplate=f"<b>{label}</b><br>%{{x}}: %{{customdata}}<extra></extra>",
+        )
+
+    if actual:
+        add("actual", "Actual", [s["year"] for s in actual], [s["net_profit"] for s in actual])
+    for name, rows in scenarios.items():
+        years = [r["year"] for r in rows]
+        values = [r["net_profit"] for r in rows]
+        if actual:  # start each scenario at the last actual point so the lines branch off history
+            years = [actual[-1]["year"]] + years
+            values = [actual[-1]["net_profit"]] + values
+        add(name, labels[name], years, values)
+
+    if obligation:
+        fig.add_hline(y=obligation / MILLION, line=dict(color=p["ref"], width=1, dash="dot"),
+                      annotation_text=f"Annual obligation {_idr(obligation)}",
+                      annotation_position="bottom right", annotation_font=dict(color=p["muted"], size=11))
+    fig = _layout(fig, mode, "Net profit: actual and projected scenarios", "IDR million", height=380)
+    all_years = [s["year"] for s in actual] + [r["year"] for rows in scenarios.values() for r in rows]
+    if all_years:  # extra room on the right for the line-end labels
+        fig.update_xaxes(range=[min(all_years) - 0.3, max(all_years) + 0.7])
+    fig.update_xaxes(type="linear", dtick=1, tickformat="d")
+    fig.update_yaxes(tickformat=",", rangemode="tozero")
+    return fig

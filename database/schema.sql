@@ -41,3 +41,28 @@ CREATE TABLE IF NOT EXISTS financial_statements (
     equity               INTEGER,
     UNIQUE (company_id, year)
 );
+
+CREATE TABLE IF NOT EXISTS projections (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id           INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    year                 INTEGER NOT NULL,
+    revenue              INTEGER NOT NULL,
+    expenses             INTEGER,              -- total projected costs (COGS + operating)
+    net_profit           INTEGER NOT NULL,
+    assumptions          TEXT,                 -- the company's stated reason for the numbers
+    UNIQUE (company_id, year)
+);
+
+-- Officer decisions on risk flags. Append-only: a new row for every decision.
+CREATE TABLE IF NOT EXISTS flag_reviews (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id       INTEGER NOT NULL REFERENCES financing_applications(id) ON DELETE CASCADE,
+    flag_key             TEXT    NOT NULL,
+    flag_title           TEXT    NOT NULL,
+    severity             TEXT    NOT NULL,
+    evidence             TEXT    NOT NULL,     -- snapshot of what the officer saw
+    decision             TEXT    NOT NULL CHECK (decision IN ('Accepted', 'Needs follow-up', 'Dismissed')),
+    reason               TEXT    NOT NULL,
+    reviewer             TEXT    NOT NULL,
+    created_at           TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
+);

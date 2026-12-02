@@ -5,6 +5,9 @@ import streamlit as st
 
 from database.connection import init_db
 from services import company_service as cs
+from services import financial_service as fs
+from services import statement_service as ss
+from seed_demo_data import seed
 
 st.set_page_config(page_title="AMANAH Lite", page_icon="🏦", layout="wide")
 init_db()
@@ -15,7 +18,13 @@ st.caption(
     "Fictional data only · Not affiliated with Bank Syariah Indonesia"
 )
 
-page = st.sidebar.radio("Menu", ["New application", "Saved applications"])
+page = st.sidebar.radio("Menu", ["New application", "Saved applications", "Financial statements"])
+
+if not ss.list_companies():
+    st.sidebar.divider()
+    if st.sidebar.button("Load fictional demo data"):
+        seed()
+        st.rerun()
 
 
 def new_application_page():
@@ -117,7 +126,113 @@ def saved_applications_page():
     st.dataframe(view, width="stretch", hide_index=True)
 
 
+def _fmt(result, kind):
+    """Format a MetricResult for display, or explain why it is unavailable."""
+    if not result.available:
+        return f"n/a — {result.note}"
+    return f"{result.value:.2f}x" if kind == "x" else f"{result.value:.1%}"
+
+
+METRIC_KINDS = {"current_ratio": "x", "net_profit_margin": "%", "debt_to_equity": "x",
+                "roa": "%", "revenue_growth": "%"}
+
+STATEMENT_LABELS = {
+    "revenue": "Revenue", "cogs": "Cost of goods sold", "operating_expenses": "Operating expenses",
+    "net_profit": "Net profit (negative = loss)", "current_assets": "Current assets",
+    "current_liabilities": "Current liabilities", "total_assets": "Total assets",
+    "total_liabilities": "Total liabilities", "equity": "Equity",
+}
+
+
+def financial_statements_page():
+    st.header("Financial statements")
+    companies = ss.list_companies()
+    if not companies:
+        st.info("No companies yet. Create an application first, or load the demo data from the sidebar.")
+        return
+
+    # Label includes the id so two companies with the same name stay distinct.
+    options = {f'{c["name"]} (#{c["id"]})': c["id"] for c in companies}
+    company_id = options[st.selectbox("Company", list(options))]
+    statements = ss.list_statements(company_id)
+
+    # ---- Entry form ----
+    with st.expander("Add or update a year", expanded=not statements):
+        st.caption("Saving a year that already exists replaces it. Amounts in whole IDR. "
+                   "Balance sheet fields are optional but needed for liquidity and leverage ratios.")
+        with st.form("statement_form"):
+            year = st.number_input("Year *", min_value=1990, max_value=date.today().year,
+                                   value=date.today().year - 1, step=1)
+            inc, bal = st.columns(2)
+            values = {}
+            with inc:
+                st.markdown("**Income statement**")
+                for f in ["revenue", "cogs", "operating_expenses", "net_profit"]:
+                    values[f] = st.number_input(STATEMENT_LABELS[f] + (" *" if f in ("revenue", "net_profit") else ""),
+                                                value=None, step=1_000_000, key=f"in_{f}")
+            with bal:
+                st.markdown("**Balance sheet**")
+                for f in ["current_assets", "current_liabilities", "total_assets", "total_liabilities", "equity"]:
+                    values[f] = st.number_input(STATEMENT_LABELS[f], value=None, step=1_000_000, key=f"in_{f}")
+            if st.form_submit_button("Save year", type="primary"):
+                data = {"year": int(year), **{k: (None if v is None else int(v)) for k, v in values.items()}}
+                errors = ss.validate_statement(data)
+                if errors:
+                    for e in errors:
+                        st.error(e)
+                else:
+                    ss.save_statement(company_id, data)
+                    st.success(f"Saved {int(year)}.")
+                    st.rerun()
+
+    if not statements:
+        return
+
+    st.caption(fs.history_status(statements))
+    for s in statements:
+        warning = fs.balance_check(s)
+        if warning:
+            st.warning(warning)
+
+    # ---- Statements table ----
+    st.subheader("Reported figures")
+    table = {"Item": [STATEMENT_LABELS[f] for f in ss.STATEMENT_FIELDS]}
+    for s in statements:
+        table[str(s["year"])] = [cs.format_idr(s[f]) for f in ss.STATEMENT_FIELDS]
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    # ---- Ratios ----
+    st.subheader("Financial ratios")
+    rows = fs.calculate_metrics(statements)
+    ratio_table = {"Metric": [fs.METRIC_INFO[k]["label"] for k in METRIC_KINDS]}
+    for r in rows:
+        ratio_table[str(r["year"])] = [_fmt(r["metrics"][k], kind) for k, kind in METRIC_KINDS.items()]
+    st.dataframe(ratio_table, hide_index=True, width="stretch")
+
+    with st.expander("What these ratios mean, and their limitations"):
+        for info in list(fs.METRIC_INFO.values()) + [fs.REPAYMENT_INFO]:
+            st.markdown(f"**{info['label']}** = {info['formula']}  \n"
+                        f"{info['meaning']}  \n*Limitation:* {info['limitation']}")
+
+    # ---- Repayment capacity ----
+    st.subheader("Repayment capacity")
+    latest = statements[-1]
+    for a in ss.list_company_applications(company_id):
+        ob = fs.annual_obligation(a["requested_amount"], a["tenor_months"], a["akad"], a["expected_margin_pct"])
+        cov = fs.repayment_coverage(latest["net_profit"], ob)
+        c1, c2, c3 = st.columns(3)
+        c1.metric(f"Application #{a['id']} · {a['akad']}", cs.format_idr(a["requested_amount"]),
+                  help=f"Tenor {a['tenor_months']} months")
+        c2.metric("Est. annual obligation", cs.format_idr(ob.value) if ob.available else "n/a", help=ob.note)
+        c3.metric(f"Coverage ({latest['year']} profit)", _fmt(cov, "x"), help=fs.REPAYMENT_INFO["formula"])
+        if not cov.available:
+            st.caption(f"Coverage not available: {cov.note}")
+    st.caption("Decision support only. Coverage is an indicator for the financing officer, not an approval.")
+
+
 if page == "New application":
     new_application_page()
-else:
+elif page == "Saved applications":
     saved_applications_page()
+else:
+    financial_statements_page()

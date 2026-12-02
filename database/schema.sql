@@ -30,8 +30,8 @@ CREATE TABLE IF NOT EXISTS financial_statements (
     year                 INTEGER NOT NULL,
     -- Income statement
     revenue              INTEGER NOT NULL,
-    cogs                 INTEGER NOT NULL DEFAULT 0,
-    operating_expenses   INTEGER NOT NULL DEFAULT 0,
+    cogs                 INTEGER,
+    operating_expenses   INTEGER,
     net_profit           INTEGER NOT NULL,
     -- Balance sheet
     current_assets       INTEGER,

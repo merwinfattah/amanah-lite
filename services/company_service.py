@@ -151,3 +151,16 @@ def format_idr(amount) -> str:
     if amount is None or pd.isna(amount):
         return "-"
     return "Rp " + f"{int(amount):,}".replace(",", ".")
+
+
+def format_idr_short(amount) -> str:
+    """Compact Indonesian format: 2_600_000_000 -> 'Rp 2,60 M' (miliar), 450_000_000 -> 'Rp 450 jt' (juta)."""
+    if amount is None or pd.isna(amount):
+        return "-"
+    sign = "-" if amount < 0 else ""
+    a = abs(amount)
+    if a >= 1_000_000_000:
+        return f"{sign}Rp {a / 1_000_000_000:.2f} M".replace(".", ",")
+    if a >= 1_000_000:
+        return f"{sign}Rp {a / 1_000_000:,.0f} jt".replace(",", ".")
+    return sign + format_idr(a)

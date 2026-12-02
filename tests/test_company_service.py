@@ -79,3 +79,9 @@ def test_invalid_data_is_not_saved(db):
 
 def test_format_idr():
     assert cs.format_idr(12_500_000) == "Rp 12.500.000"
+
+
+def test_format_idr_short():
+    assert cs.format_idr_short(2_600_000_000) == "Rp 2,60 M"
+    assert cs.format_idr_short(450_000_000) == "Rp 450 jt"
+    assert cs.format_idr_short(-10_000_000) == "-Rp 10 jt"

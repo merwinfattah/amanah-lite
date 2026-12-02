@@ -8,6 +8,7 @@ from services import company_service as cs
 from services import financial_service as fs
 from services import statement_service as ss
 from seed_demo_data import seed
+import charts
 
 st.set_page_config(page_title="AMANAH Lite", page_icon="🏦", layout="wide")
 init_db()
@@ -18,7 +19,7 @@ st.caption(
     "Fictional data only · Not affiliated with Bank Syariah Indonesia"
 )
 
-page = st.sidebar.radio("Menu", ["New application", "Saved applications", "Financial statements"])
+page = st.sidebar.radio("Menu", ["Dashboard", "New application", "Saved applications", "Financial statements"])
 
 if not ss.list_companies():
     st.sidebar.divider()
@@ -144,16 +145,109 @@ STATEMENT_LABELS = {
 }
 
 
-def financial_statements_page():
-    st.header("Financial statements")
+def pick_company(key):
+    """Company dropdown. Returns the company id, or None if there are no companies."""
     companies = ss.list_companies()
     if not companies:
         st.info("No companies yet. Create an application first, or load the demo data from the sidebar.")
-        return
-
+        return None
     # Label includes the id so two companies with the same name stay distinct.
     options = {f'{c["name"]} (#{c["id"]})': c["id"] for c in companies}
-    company_id = options[st.selectbox("Company", list(options))]
+    return options[st.selectbox("Company", list(options), key=key)]
+
+
+def statements_table(statements):
+    table = {"Item": [STATEMENT_LABELS[f] for f in ss.STATEMENT_FIELDS]}
+    for s in statements:
+        table[str(s["year"])] = [cs.format_idr(s[f]) for f in ss.STATEMENT_FIELDS]
+    st.dataframe(table, hide_index=True, width="stretch")
+
+
+def ratios_table(statements):
+    rows = fs.calculate_metrics(statements)
+    table = {"Metric": [fs.METRIC_INFO[k]["label"] for k in METRIC_KINDS]}
+    for r in rows:
+        table[str(r["year"])] = [_fmt(r["metrics"][k], kind) for k, kind in METRIC_KINDS.items()]
+    st.dataframe(table, hide_index=True, width="stretch")
+
+
+def _delta(cur, prev, kind):
+    """Change vs previous year for st.metric, or None if either year is unavailable."""
+    if prev is None or not cur.available or not prev.available:
+        return None
+    d = cur.value - prev.value
+    return f"{d:+.2f}x" if kind == "x" else f"{d * 100:+.1f} pp"
+
+
+def dashboard_page():
+    st.header("Company dashboard")
+    company_id = pick_company("dash_company")
+    if company_id is None:
+        return
+    statements = ss.list_statements(company_id)
+    if not statements:
+        st.info("This company has no financial statements yet. Add them under 'Financial statements'.")
+        return
+
+    mode = "dark" if st.context.theme.type == "dark" else "light"
+    rows = fs.calculate_metrics(statements)
+    latest, prev = rows[-1], (rows[-2] if len(rows) > 1 else None)
+    latest_s, prev_s = statements[-1], (statements[-2] if len(statements) > 1 else None)
+    st.caption(f"Latest year: {latest['year']} · {fs.history_status(statements)}")
+
+    # ---- KPI tiles ----
+    k1, k2, k3, k4, k5 = st.columns(5)
+    rev_delta = None
+    if prev_s and prev_s.get("revenue"):
+        rev_delta = f"{(latest_s['revenue'] - prev_s['revenue']) / prev_s['revenue']:+.1%}"
+    k1.metric("Revenue", cs.format_idr_short(latest_s["revenue"]), rev_delta, border=True, height="stretch")
+    for col, key, kind, inverse in [
+        (k2, "net_profit_margin", "%", False),
+        (k3, "current_ratio", "x", False),
+        (k4, "debt_to_equity", "x", True),   # lower leverage is better -> inverted colors
+    ]:
+        cur = latest["metrics"][key]
+        col.metric(fs.METRIC_INFO[key]["label"], _fmt(cur, kind) if cur.available else "n/a",
+                   _delta(cur, prev["metrics"][key] if prev else None, kind),
+                   delta_color="inverse" if inverse else "normal",
+                   help=cur.note or fs.METRIC_INFO[key]["formula"], border=True, height="stretch")
+
+    apps = ss.list_company_applications(company_id)
+    if apps:
+        a = apps[-1]
+        ob = fs.annual_obligation(a["requested_amount"], a["tenor_months"], a["akad"], a["expected_margin_pct"])
+        cov = fs.repayment_coverage(latest_s["net_profit"], ob)
+        k5.metric("Repayment coverage", _fmt(cov, "x") if cov.available else "n/a",
+                  f"#{a['id']} {a['akad']}", delta_color="off", delta_arrow="off",
+                  help=f"{fs.REPAYMENT_INFO['formula']}. {cov.note or ob.note}", border=True, height="stretch")
+    else:
+        k5.metric("Repayment coverage", "n/a", help="No financing application for this company", border=True, height="stretch")
+
+    # ---- Charts ----
+    st.plotly_chart(charts.revenue_cost_profit_chart(statements, mode), width="stretch",
+                    config={"displayModeBar": False})
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.plotly_chart(charts.ratio_trend_chart(statements, "current_ratio", mode, 1.0, "1.0x"),
+                        width="stretch", config={"displayModeBar": False})
+    with c2:
+        st.plotly_chart(charts.ratio_trend_chart(statements, "net_profit_margin", mode, 0.0, "break-even"),
+                        width="stretch", config={"displayModeBar": False})
+    with c3:
+        st.plotly_chart(charts.ratio_trend_chart(statements, "debt_to_equity", mode),
+                        width="stretch", config={"displayModeBar": False})
+
+    with st.expander("View the data behind these charts"):
+        statements_table(statements)
+        ratios_table(statements)
+    st.caption("Decision support only. Indicators help the financing officer review the case; they are not an approval.")
+
+
+def financial_statements_page():
+    st.header("Financial statements")
+    company_id = pick_company("fs_company")
+    if company_id is None:
+        return
     statements = ss.list_statements(company_id)
 
     # ---- Entry form ----
@@ -196,18 +290,11 @@ def financial_statements_page():
 
     # ---- Statements table ----
     st.subheader("Reported figures")
-    table = {"Item": [STATEMENT_LABELS[f] for f in ss.STATEMENT_FIELDS]}
-    for s in statements:
-        table[str(s["year"])] = [cs.format_idr(s[f]) for f in ss.STATEMENT_FIELDS]
-    st.dataframe(table, hide_index=True, width="stretch")
+    statements_table(statements)
 
     # ---- Ratios ----
     st.subheader("Financial ratios")
-    rows = fs.calculate_metrics(statements)
-    ratio_table = {"Metric": [fs.METRIC_INFO[k]["label"] for k in METRIC_KINDS]}
-    for r in rows:
-        ratio_table[str(r["year"])] = [_fmt(r["metrics"][k], kind) for k, kind in METRIC_KINDS.items()]
-    st.dataframe(ratio_table, hide_index=True, width="stretch")
+    ratios_table(statements)
 
     with st.expander("What these ratios mean, and their limitations"):
         for info in list(fs.METRIC_INFO.values()) + [fs.REPAYMENT_INFO]:
@@ -230,7 +317,9 @@ def financial_statements_page():
     st.caption("Decision support only. Coverage is an indicator for the financing officer, not an approval.")
 
 
-if page == "New application":
+if page == "Dashboard":
+    dashboard_page()
+elif page == "New application":
     new_application_page()
 elif page == "Saved applications":
     saved_applications_page()

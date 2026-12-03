@@ -66,3 +66,17 @@ CREATE TABLE IF NOT EXISTS flag_reviews (
     reviewer             TEXT    NOT NULL,
     created_at           TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
+
+-- Every AI call (live or saved example), with the exact input and output.
+CREATE TABLE IF NOT EXISTS ai_logs (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id       INTEGER NOT NULL REFERENCES financing_applications(id) ON DELETE CASCADE,
+    source               TEXT    NOT NULL,     -- 'live' or 'example'
+    model                TEXT    NOT NULL,
+    language             TEXT    NOT NULL,
+    facts_sheet          TEXT    NOT NULL,     -- exactly what the AI was given
+    output               TEXT,                 -- JSON, null if the call failed
+    checks               TEXT,                 -- JSON results of the post-checks
+    error                TEXT,
+    created_at           TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
+);

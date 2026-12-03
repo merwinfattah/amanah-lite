@@ -2,4 +2,7 @@ streamlit==1.67.0
 pandas==3.0.5
 plotly
 python-dotenv
+openai==3.63.0
+google-genai==3.7.0
+pydantic==2.13.5
 pytest

@@ -1,5 +1,8 @@
 """AMANAH Lite — Streamlit entry point. Run with:  streamlit run app.py"""
+import os
 from datetime import date
+
+from dotenv import load_dotenv
 
 import streamlit as st
 
@@ -11,11 +14,31 @@ from services import projection_service as ps
 from services import projection_analysis as pa
 from services import risk_service as rs
 from services import review_service as rv
+from services import ai_service as ai
 from seed_demo_data import seed
 import charts
 
 st.set_page_config(page_title="AMANAH Lite", page_icon="🏦", layout="wide")
 init_db()
+load_dotenv()
+
+
+def _secret(name):
+    """Local: .env file. Streamlit Cloud: app secrets. None if neither is set."""
+    value = os.getenv(name)
+    if value and not value.startswith("your-"):
+        return value
+    try:
+        return st.secrets.get(name)
+    except Exception:
+        return None
+
+
+def get_ai_config():
+    """(provider, key) for the configured AI provider, or (None, None)."""
+    keys = {"gemini": _secret("GEMINI_API_KEY"), "openai": _secret("OPENAI_API_KEY")}
+    provider = ai.get_provider(keys)
+    return provider, keys.get(provider) if provider else None
 
 st.title("AMANAH Lite")
 st.caption(
@@ -464,6 +487,109 @@ def projections_page():
 DECISION_ICONS = {"Accepted": ":material/task_alt:", "Needs follow-up": ":material/pending_actions:",
                   "Dismissed": ":material/do_not_disturb_on:"}
 
+def ai_section(app, company, statements, projections, flags):
+    st.subheader("AI draft analysis")
+    st.caption("The AI only rewrites figures that were already calculated above into a draft for the officer. "
+               "It does not calculate, score, recommend a decision, or assess Shariah compliance.")
+    facts = ai.build_facts_sheet(company, app, statements, projections, flags)
+    provider, key = get_ai_config()
+    col1, col2 = st.columns([1, 3])
+    language = col1.selectbox("Language", list(ai.LANGUAGE_NOTE), key="ai_lang")
+
+    if key:
+        model = ai.get_model(provider)
+        col2.caption(f"Live AI: {model} ({provider})")
+        if col2.button("Generate AI draft", type="primary"):
+            with st.spinner("Asking the model..."):
+                try:
+                    analysis = ai.generate_analysis(facts, key, language, provider)
+                    checks = ai.run_checks(analysis, facts, flags, company["name"])
+                    ai.log_call(app["id"], "live", model, language, facts, analysis, checks)
+                except Exception as e:  # network, quota, invalid key...
+                    ai.log_call(app["id"], "live", model, language, facts, None, None, error=str(e)[:500])
+                    # Kept in session state so the message survives the page refresh below.
+                    st.session_state["ai_error"] = (f"The AI call failed ({type(e).__name__}: {str(e)[:120]}). "
+                                                    "The rest of the app is unaffected.")
+            st.rerun()
+    else:
+        col2.caption("No API key configured, so live generation is off. You can view a saved example "
+                     "for the demo companies.")
+        if col2.button("Show saved example"):
+            loaded = ai.load_example(company["name"], language)
+            if loaded is None:
+                st.info("No saved example for this company and language. Add an API key to generate one.")
+            else:
+                analysis, meta = loaded
+                checks = ai.run_checks(analysis, facts, flags, company["name"])
+                ai.log_call(app["id"], "example", meta["source"], language, facts, analysis, checks)
+                st.rerun()
+
+    if "ai_error" in st.session_state:
+        st.error(st.session_state.pop("ai_error"), icon=":material/cloud_off:")
+
+    log = ai.latest_log(app["id"])
+    if not log:
+        return
+    a, checks = log["analysis"], log["checks"]
+    source = "live call" if log["source"] == "live" else "saved example"
+    st.warning(f"**AI-generated draft. Verify before use.** · {source} · {log['model']} · "
+               f"{log['language']} · {log['created_at']}", icon=":material/smart_toy:")
+    if log["facts_sheet"] != facts:
+        st.warning("The figures have changed since this draft was made. Generate it again.",
+                   icon=":material/update:")
+    if checks.get("unverified_numbers"):
+        st.error("Numbers not found in the facts sheet (check them, the AI may have invented or "
+                 "re-calculated them): " + ", ".join(checks["unverified_numbers"]), icon=":material/rule:")
+    if checks.get("forbidden_language"):
+        st.error("The draft uses decision or compliance language it was told not to use: "
+                 + ", ".join(checks["forbidden_language"]), icon=":material/gpp_bad:")
+    if checks.get("unknown_flag_keys"):
+        st.warning("Some questions reference flags that don't exist: " + ", ".join(checks["unknown_flag_keys"]))
+    if not any(checks.values()):
+        st.success("Automatic checks passed: every number appears in the facts sheet, no decision or "
+                   "compliance language, all questions linked to real flags.", icon=":material/verified:")
+
+    c1, c2, c3 = st.columns(3)
+    for col, title, items in [(c1, "Facts", a.facts), (c2, "Assumptions", a.assumptions),
+                              (c3, "Uncertainties", a.uncertainties)]:
+        with col.container(border=True):
+            st.markdown(f"**{title}**")
+            st.markdown("\n".join(f"- {i}" for i in items) or "—")
+    titles = {f.key: f.title for f in flags}
+    st.markdown("**Questions for the client visit**")
+    for i, q in enumerate(a.questions, 1):
+        tag = titles.get(q.flag_key, "General" if q.flag_key == "GENERAL" else f"unknown flag {q.flag_key}")
+        st.markdown(f"{i}. {q.question}  \n   <small>Follows up: {tag}</small>", unsafe_allow_html=True)
+    st.markdown("**Inconsistencies between text and numbers**")
+    st.markdown("\n".join(f"- {i}" for i in a.inconsistencies) or "None found.")
+
+    with st.expander("What the AI was given (facts sheet)"):
+        st.code(log["facts_sheet"], language=None)
+    st.download_button("Download draft memo (Markdown)", ai_memo_markdown(app, company, flags, log),
+                       file_name=f"draft_memo_application_{app['id']}.md")
+
+
+def ai_memo_markdown(app, company, flags, log):
+    a = log["analysis"]
+    reviews = rv.latest_reviews(app["id"])
+    lines = [f"# Draft financing analysis memo: application #{app['id']}",
+             f"*{company['name']} · {app['akad']} · {cs.format_idr(app['requested_amount'])} · "
+             f"{app['tenor_months']} months*", "",
+             "> DRAFT. Prepared with AMANAH Lite (independent portfolio prototype, fictional data). "
+             "AI-written sections must be verified by the officer. No decision or Shariah ruling is made here.", "",
+             "## Facts", *[f"- {x}" for x in a.facts], "",
+             "## Assumptions", *[f"- {x}" for x in a.assumptions], "",
+             "## Uncertainties", *[f"- {x}" for x in a.uncertainties], "",
+             "## Risk flags and officer review"]
+    for f in flags:
+        r = reviews.get(f.key)
+        status = f"{r['decision']} by {r['reviewer']}: {r['reason']}" if r else "Not yet reviewed"
+        lines.append(f"- **{f.severity.upper()} · {f.title}**: {f.evidence} *Review: {status}*")
+    lines += ["", "## Questions for the client visit", *[f"{i}. {q.question}" for i, q in enumerate(a.questions, 1)],
+              "", "## Inconsistencies", *([f"- {x}" for x in a.inconsistencies] or ["- None found."]), "",
+              f"*AI source: {log['model']} ({log['source']}), {log['created_at']}.*"]
+    return "\n".join(lines)
+
 
 def risk_review_page():
     st.header("Risk review")
@@ -477,9 +603,11 @@ def risk_review_page():
     reviewer = st.text_input("Reviewer name (recorded with every decision)", key="reviewer_name",
                              placeholder="e.g. Officer A. Rahman (fictional)")
 
-    company = {"name": app["company_name"], "business_description": app["business_description"]}
-    flags = rs.build_risk_flags(company, app, ss.list_statements(app["company_id"]),
-                                ps.list_projections(app["company_id"]))
+    company = {"name": app["company_name"], "business_description": app["business_description"],
+               "industry": app["industry"]}
+    statements = ss.list_statements(app["company_id"])
+    projections = ps.list_projections(app["company_id"])
+    flags = rs.build_risk_flags(company, app, statements, projections)
     reviews = rv.latest_reviews(app["id"])
     counts = rs.severity_counts(flags)
 
@@ -531,6 +659,10 @@ def risk_review_page():
                             else:
                                 rv.save_review(app["id"], f, decision, reason, reviewer)
                                 st.rerun()
+
+    st.divider()
+    ai_section(app, company, statements, projections, flags)
+    st.divider()
 
     with st.expander("Rule thresholds"):
         for name, text in rs.THRESHOLD_TEXT:

@@ -155,8 +155,9 @@ def build_risk_flags(company: dict, application: dict, statements: list[dict],
     # ---------------- Repayment ----------------
     ob = fs.annual_obligation(application["requested_amount"], application["tenor_months"], akad,
                               application["expected_margin_pct"])
-    cov = fs.repayment_coverage(latest["net_profit"], ob)
-    basis = "capital return only" if akad in PROFIT_SHARING_AKAD else "principal + margin"
+    cov = fs.coverage_for(latest["net_profit"], ob, akad, application.get("bank_nisbah_pct"))
+    basis = ("capital return paid from profit left after the bank's profit share" if akad in PROFIT_SHARING_AKAD
+             else "principal + margin")
     if ob.available and not cov.available:
         add("REP_NOT_COVERED", "Repayment", "high", "Latest profit cannot cover payments",
             f"{cov.note}. Estimated annual obligation {ob.value:,.0f} IDR ({basis}).".replace(",", "."),
@@ -219,6 +220,9 @@ def _contract_flags(company: dict, application: dict, projections: list[dict]) -
             f"Description or purpose mentions: {', '.join(screening)}.",
             "Keyword match on business activity. " + review)
     return flags
+
+
+contract_flags = _contract_flags  # public name, used by the contract comparison
 
 
 def severity_counts(flags: list[RiskFlag]) -> dict:

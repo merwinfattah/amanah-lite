@@ -115,7 +115,7 @@ def build_facts_sheet(company: dict, application: dict, statements: list[dict],
         lines.append(f"- Estimated annual obligation: {format_idr(ob.value)} ({ob.note})")
         if statements:
             latest = sorted(statements, key=lambda x: x["year"])[-1]
-            cov = fs.repayment_coverage(latest["net_profit"], ob)
+            cov = fs.coverage_for(latest["net_profit"], ob, a["akad"], a.get("bank_nisbah_pct"))
             lines.append(f"- Repayment coverage on {latest['year']} profit: "
                          f"{f'{cov.value:.2f}x' if cov.available else 'n/a (' + cov.note + ')'}")
 
@@ -135,7 +135,7 @@ def build_facts_sheet(company: dict, application: dict, statements: list[dict],
             for r in rows:
                 part = f"{r['year']} net profit {format_idr(round(r['net_profit']))}"
                 if ob.available:
-                    cov = fs.repayment_coverage(round(r["net_profit"]), ob)
+                    cov = fs.coverage_for(r["net_profit"], ob, a["akad"], a.get("bank_nisbah_pct"))
                     part += f", coverage {f'{cov.value:.2f}x' if cov.available else 'n/a'}"
                 if a["akad"] in PROFIT_SHARING_AKAD:
                     share = pa.bank_profit_share(r["net_profit"], a["bank_nisbah_pct"])

@@ -155,3 +155,22 @@ def scenario_profit_chart(statements: list[dict], scenarios: dict, labels: dict,
     fig.update_xaxes(type="linear", dtick=1, tickformat="d")
     fig.update_yaxes(tickformat=",", rangemode="tozero")
     return fig
+
+
+def contract_return_chart(result: dict, scenario_labels: dict, mode: str = "light") -> go.Figure:
+    """Grouped bars: the bank's annual return under each scenario, one bar per contract.
+    Flat bars = fixed return (customer carries the projection risk); varying bars = the bank does."""
+    p = PALETTE[mode]
+    names = [n for n in ("optimistic", "base", "pessimistic", "actual") if n in result["scenarios"]]
+    x = [scenario_labels[n] for n in names]
+    fig = go.Figure()
+    for i, (akad, c) in enumerate(result["contracts"].items()):   # fixed order -> fixed color per contract
+        values = [c["scenarios"][n]["bank_return"] for n in names]
+        fig.add_bar(name=akad, x=x, y=[v / MILLION for v in values],
+                    marker=dict(color=p["series"][i], line=dict(width=0)),
+                    customdata=[_idr(v) for v in values],
+                    hovertemplate=f"<b>{akad}</b><br>%{{x}}: %{{customdata}} per year<extra></extra>")
+    fig.update_layout(barmode="group", bargap=0.3, bargroupgap=0.06)
+    fig = _layout(fig, mode, "Bank's annual return under each scenario", "IDR million", height=360)
+    fig.update_yaxes(tickformat=",", rangemode="tozero")
+    return fig

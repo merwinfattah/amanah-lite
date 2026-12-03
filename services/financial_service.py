@@ -182,9 +182,21 @@ def repayment_coverage(net_profit: int | None, obligation: MetricResult) -> Metr
     return _ratio(key, net_profit, obligation.value)
 
 
+def coverage_for(net_profit, obligation: MetricResult, akad: str, nisbah_pct: float | None) -> MetricResult:
+    """Repayment coverage used everywhere in the app.
+
+    Murabahah / Ijarah: net profit ÷ annual obligation.
+    Musyarakah / Mudharabah: the bank's profit share is paid out of the same profit, so only the
+    profit left after that share is available for the capital return.
+    """
+    if net_profit is not None and akad in PROFIT_SHARING_AKAD and nisbah_pct and net_profit > 0:
+        net_profit = net_profit - net_profit * nisbah_pct / 100
+    return repayment_coverage(None if net_profit is None else round(net_profit), obligation)
+
+
 REPAYMENT_INFO = {
     "label": "Repayment coverage",
-    "formula": "Latest net profit ÷ Estimated annual obligation",
+    "formula": "Latest net profit ÷ Estimated annual obligation (for Musyarakah / Mudharabah: profit after the bank's profit share ÷ capital return)",
     "meaning": "Does the business currently earn enough to cover the yearly payments on this financing? Below 1.0x means it does not, based on last year's profit.",
     "limitation": "Uses net profit as a stand-in for cash flow (no cash-flow statement in this prototype) and ignores the customer's other existing obligations. Margin is treated as flat.",
 }

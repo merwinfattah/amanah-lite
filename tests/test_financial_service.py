@@ -117,3 +117,14 @@ def test_coverage_with_loss():
     ob = fs.annual_obligation(120_000_000, 12, "Murabahah", 10.0)
     r = fs.repayment_coverage(-10, ob)
     assert r.value is None and "loss" in r.note
+
+
+def test_coverage_for_profit_sharing_subtracts_bank_share():
+    ob = fs.annual_obligation(120_000_000, 24, "Musyarakah", None)          # 60M capital return per year
+    assert fs.coverage_for(100_000_000, ob, "Musyarakah", 40).value == pytest.approx(1.0)   # (100-40)/60
+    assert fs.coverage_for(100_000_000, ob, "Musyarakah", None).value == pytest.approx(100 / 60)
+
+
+def test_coverage_for_asset_based_unchanged():
+    ob = fs.annual_obligation(120_000_000, 12, "Murabahah", 10.0)
+    assert fs.coverage_for(264_000_000, ob, "Murabahah", 35).value == pytest.approx(2.0)

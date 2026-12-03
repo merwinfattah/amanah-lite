@@ -15,7 +15,9 @@ from services import projection_analysis as pa
 from services import risk_service as rs
 from services import review_service as rv
 from services import ai_service as ai
-from seed_demo_data import seed
+from seed_demo_data import reset, seed
+from services import akad_service as ak
+from services import akad_comparison as ac
 import charts
 
 st.set_page_config(page_title="AMANAH Lite", page_icon="🏦", layout="wide")
@@ -43,16 +45,12 @@ def get_ai_config():
 st.title("AMANAH Lite")
 st.caption(
     "Contract-aware financing analysis assistant · Independent portfolio prototype · "
-    "Fictional data only · Not affiliated with Bank Syariah Indonesia"
+    "Fictional data only · Not affiliated with any bank"
 )
 
-page = st.sidebar.radio("Menu", ["Dashboard", "New application", "Saved applications", "Financial statements", "Projections", "Risk review"])
-
+# First visit (e.g. a fresh cloud deployment): load the fictional demo companies automatically.
 if not ss.list_companies():
-    st.sidebar.divider()
-    if st.sidebar.button("Load fictional demo data"):
-        seed()
-        st.rerun()
+    seed()
 
 
 def new_application_page():
@@ -126,7 +124,8 @@ def new_application_page():
             app_id = cs.create_application(data)
             st.success(
                 f"Saved application #{app_id} for {company_name.strip()} — "
-                f"{cs.format_idr(requested_amount)} via {akad}."
+                f"{cs.format_idr(requested_amount)} via {akad}. "
+                "Next: add its financial statements, then projections, then open Risk review."
             )
 
 
@@ -207,6 +206,20 @@ def _delta(cur, prev, kind):
 
 
 def dashboard_page():
+    with st.expander("About this prototype", icon=":material/info:"):
+        st.markdown(
+            "**AMANAH Lite** helps a financing officer at an Islamic bank review a business financing "
+            "application.\n\n"
+            "1. **Dashboard / Financial statements:** ratios calculated in tested Python code.\n"
+            "2. **Projections:** the company's forecast compared with its own history, with three scenarios.\n"
+            "3. **Risk review:** transparent rule-based flags, each with evidence; the officer records a "
+            "decision and reason for every flag (audit trail).\n"
+            "4. **AI draft:** an AI model rewrites the calculated facts into a draft memo and client-visit "
+            "questions. Python checks every number it writes.\n"
+            "5. **Contract guide:** how Murabahah, Musyarakah, Mudharabah and Ijarah change the analysis; "
+            "Shariah matters are referred to qualified personnel.\n\n"
+            "The app never approves, rejects, scores, or rules on Shariah compliance. "
+            "All companies and figures are fictional. Try **UD Tani Makmur** in Projections and Risk review.")
     st.header("Company dashboard")
     company_id = pick_company("dash_company")
     if company_id is None:
@@ -243,7 +256,7 @@ def dashboard_page():
     if apps:
         a = apps[-1]
         ob = fs.annual_obligation(a["requested_amount"], a["tenor_months"], a["akad"], a["expected_margin_pct"])
-        cov = fs.repayment_coverage(latest_s["net_profit"], ob)
+        cov = fs.coverage_for(latest_s["net_profit"], ob, a["akad"], a["bank_nisbah_pct"])
         k5.metric("Repayment coverage", _fmt(cov, "x") if cov.available else "n/a",
                   f"#{a['id']} {a['akad']}", delta_color="off", delta_arrow="off",
                   help=f"{fs.REPAYMENT_INFO['formula']}. {cov.note or ob.note}", border=True, height="stretch")
@@ -333,7 +346,7 @@ def financial_statements_page():
     latest = statements[-1]
     for a in ss.list_company_applications(company_id):
         ob = fs.annual_obligation(a["requested_amount"], a["tenor_months"], a["akad"], a["expected_margin_pct"])
-        cov = fs.repayment_coverage(latest["net_profit"], ob)
+        cov = fs.coverage_for(latest["net_profit"], ob, a["akad"], a["bank_nisbah_pct"])
         c1, c2, c3 = st.columns(3)
         c1.metric(f"Application #{a['id']} · {a['akad']}", cs.format_idr(a["requested_amount"]),
                   help=f"Tenor {a['tenor_months']} months")
@@ -458,7 +471,7 @@ def projections_page():
                    "Revenue": cs.format_idr_short(r["revenue"]),
                    "Net profit": cs.format_idr_short(r["net_profit"])}
             if ob and ob.available:
-                cov = fs.repayment_coverage(round(r["net_profit"]), ob)
+                cov = fs.coverage_for(r["net_profit"], ob, app["akad"], app["bank_nisbah_pct"])
                 row["Repayment coverage"] = f"{cov.value:.2f}x" if cov.available else f"n/a — {cov.note}"
             if app and app["akad"] in cs.PROFIT_SHARING_AKAD:
                 share = pa.bank_profit_share(r["net_profit"], app["bank_nisbah_pct"])
@@ -585,10 +598,133 @@ def ai_memo_markdown(app, company, flags, log):
         r = reviews.get(f.key)
         status = f"{r['decision']} by {r['reviewer']}: {r['reason']}" if r else "Not yet reviewed"
         lines.append(f"- **{f.severity.upper()} · {f.title}**: {f.evidence} *Review: {status}*")
+    ref = ak.shariah_referral(app, flags)
+    lines += ["", "## Shariah review referral", f"*{ref['fatwa']}*", *[f"- [ ] {c}" for c in ref["checklist"]],
+              f"*{ref['note']}*"]
     lines += ["", "## Questions for the client visit", *[f"{i}. {q.question}" for i, q in enumerate(a.questions, 1)],
               "", "## Inconsistencies", *([f"- {x}" for x in a.inconsistencies] or ["- None found."]), "",
               f"*AI source: {log['model']} ({log['source']}), {log['created_at']}.*"]
     return "\n".join(lines)
+
+
+COMPARISON_SCENARIO_LABELS = {"optimistic": "Company projection", "base": "Historical trend",
+                              "pessimistic": "Stress", "actual": "Latest actual year"}
+
+
+def contract_comparison_section():
+    st.subheader("Compare contracts for an application")
+    st.caption("The same application, calculated under each of the four contracts. This shows who carries "
+               "which risk. It is not a recommendation: contract choice depends on the bank's policy, the "
+               "customer's need and Shariah review.")
+    apps = rv.list_applications_with_company()
+    if not apps:
+        st.info("No applications yet.")
+        return
+    labels = {f"#{a['id']} · {a['company_name']} · proposed {a['akad']}": a for a in apps}
+    app = labels[st.selectbox("Financing application", list(labels), key="cmp_app")]
+    c1, c2 = st.columns(2)
+    margin = c1.number_input("Assumed annual margin / ujrah for Murabahah and Ijarah (%)", 0.5, 50.0,
+                             float(app["expected_margin_pct"] or 10.0), 0.5, key=f"cmp_m_{app['id']}")
+    nisbah = c2.number_input("Assumed bank profit-sharing ratio for Musyarakah and Mudharabah (%)", 1.0, 99.0,
+                             float(app["bank_nisbah_pct"] or 30.0), 1.0, key=f"cmp_n_{app['id']}")
+    company = {"name": app["company_name"], "business_description": app["business_description"]}
+    statements = ss.list_statements(app["company_id"])
+    projections = ps.list_projections(app["company_id"])
+    result = ac.compare(company, app, statements, projections, margin, nisbah)
+    if not result["scenarios"]:
+        st.info("This company has no financial statements yet, so contracts can't be compared.")
+        return
+
+    names = [n for n in ac.SCENARIO_ORDER if n in result["scenarios"]]
+    year = result["scenarios"][names[0]][0]
+    cols = {akad + (" (proposed)" if akad == app["akad"] else ""): c for akad, c in result["contracts"].items()}
+
+    def fit_text(c):
+        if not c["fit"]:
+            return "No rule-based issue found"
+        return "; ".join(f"{SEVERITY_DISPLAY[f.severity][2]}: {f.title}" for f in c["fit"])
+
+    rows = {"Type": [c["type"] for c in cols.values()],
+            "Fixed annual payment to bank": [cs.format_idr_short(c["obligation"].value) for c in cols.values()],
+            "Bank's return": [c["return_type"] for c in cols.values()]}
+    for n in names:
+        rows[f"Bank's return · {COMPARISON_SCENARIO_LABELS[n]} {year}"] = [
+            cs.format_idr_short(c["scenarios"][n]["bank_return"]) for c in cols.values()]
+    for n in names:
+        rows[f"Payment coverage · {COMPARISON_SCENARIO_LABELS[n]} {year}"] = [
+            (f"{v.value:.2f}x" if v.available else f"n/a ({v.note})")
+            for v in (c["scenarios"][n]["coverage"] for c in cols.values())]
+    rows["Who bears a business loss"] = [c["loss"] for c in cols.values()]
+    rows["Fit with the stated purpose"] = [fit_text(c) for c in cols.values()]
+    import pandas as pd
+    st.table(pd.DataFrame(rows, index=list(cols)).T)
+
+    mode = "dark" if st.context.theme.type == "dark" else "light"
+    st.plotly_chart(charts.contract_return_chart(result, COMPARISON_SCENARIO_LABELS, mode),
+                    width="stretch", config={"displayModeBar": False})
+
+    # Plain-language reading of the comparison, generated from the numbers above.
+    fixed = result["contracts"]["Murabahah"]
+    shared = result["contracts"]["Musyarakah"]
+    worst = names[-1]
+    if len(names) > 1:
+        lo = min(s["bank_return"] for s in shared["scenarios"].values())
+        hi = max(s["bank_return"] for s in shared["scenarios"].values())
+        cov = fixed["scenarios"][worst]["coverage"]
+        st.info(
+            f"**Who carries the projection risk.** Under Murabahah and Ijarah the bank earns "
+            f"{cs.format_idr_short(fixed['scenarios'][worst]['bank_return'])} a year in every scenario, so the "
+            f"customer carries the risk: coverage in the {COMPARISON_SCENARIO_LABELS[worst].lower()} case is "
+            f"{f'{cov.value:.2f}x' if cov.available else 'n/a'}. Under Musyarakah and Mudharabah the bank's return "
+            f"ranges from {cs.format_idr_short(lo)} to {cs.format_idr_short(hi)}, so the bank shares that risk; "
+            "under Mudharabah it also bears the capital loss.", icon=":material/balance:")
+    st.caption("Payment coverage = profit left after the bank's profit share ÷ fixed annual payment "
+               "(principal + margin/ujrah, or capital return for profit-sharing). Margin and nisbah are "
+               "assumptions you can change above. Simplifications: flat margin; profit share applied to the "
+               "whole company's profit.")
+
+
+def contract_guide_page():
+    st.header("Contract guide")
+    contract_comparison_section()
+    st.divider()
+    st.subheader("Reference: the four contracts")
+    st.caption(ak.DISCLAIMER)
+    import pandas as pd
+    akads = list(ak.AKAD_GUIDE)
+    table = pd.DataFrame({name: [ak.AKAD_GUIDE[name][key] for _, key in ak.COMPARISON_ROWS] for name in akads},
+                         index=[label for label, _ in ak.COMPARISON_ROWS])
+    st.table(table)  # static table: wraps long text so all four contracts are visible
+    st.info(ak.LATE_PAYMENT, icon=":material/gavel:")
+    for tab, name in zip(st.tabs(akads), akads):
+        g = ak.AKAD_GUIDE[name]
+        with tab:
+            st.markdown(f"**{name}** · {g['type']}  \n{g['how']}")
+            st.caption(g["fatwa"])
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**Structural requirements**")
+                st.markdown("\n".join(f"- {r}" for r in g["requirements"]))
+            with c2:
+                st.markdown("**Shariah review checklist** (for qualified personnel)")
+                st.markdown("\n".join(f"- {r}" for r in g["checklist"]))
+            st.markdown(f"**How AMANAH Lite treats {name}:** " + (
+                "repayment coverage uses principal plus the agreed margin / ujrah as a fixed obligation."
+                if name in cs.ASSET_BASED_AKAD else
+                "only the return of capital is treated as an obligation; the bank's profit share is shown per "
+                "scenario because it depends on actual results."))
+
+
+def shariah_referral_section(app, flags):
+    ref = ak.shariah_referral(app, flags)
+    st.subheader("Shariah review referral")
+    st.caption(ref["note"])
+    with st.container(border=True):
+        st.markdown(f"**Contract:** {ref['akad']} · *{ref['fatwa']}*")
+        if ref["flags"]:
+            st.markdown("**Raised by the rules above:** " + "; ".join(f.title for f in ref["flags"]))
+        st.markdown("**Checklist for qualified Shariah personnel**")
+        st.markdown("\n".join(f"- [ ] {item}" for item in ref["checklist"]))
 
 
 def risk_review_page():
@@ -660,6 +796,7 @@ def risk_review_page():
                                 rv.save_review(app["id"], f, decision, reason, reviewer)
                                 st.rerun()
 
+    shariah_referral_section(app, flags)
     st.divider()
     ai_section(app, company, statements, projections, flags)
     st.divider()
@@ -677,15 +814,39 @@ def risk_review_page():
                "use the bank's user accounts and role-based access.")
 
 
-if page == "Dashboard":
-    dashboard_page()
-elif page == "New application":
-    new_application_page()
-elif page == "Saved applications":
-    saved_applications_page()
-elif page == "Financial statements":
-    financial_statements_page()
-elif page == "Projections":
-    projections_page()
-else:
-    risk_review_page()
+# --------------------------------------------------------------------------
+# Navigation: sidebar menu with sections and icons
+# --------------------------------------------------------------------------
+PAGES = {
+    "Overview": [("Dashboard", dashboard_page, ":material/dashboard:", "dashboard")],
+    "Applications": [
+        ("New application", new_application_page, ":material/add_circle:", "new-application"),
+        ("Saved applications", saved_applications_page, ":material/folder_open:", "applications"),
+    ],
+    "Analysis": [
+        ("Financial statements", financial_statements_page, ":material/table_chart:", "financial-statements"),
+        ("Projections", projections_page, ":material/trending_up:", "projections"),
+        ("Risk review", risk_review_page, ":material/fact_check:", "risk-review"),
+    ],
+    "Reference": [("Contract guide", contract_guide_page, ":material/menu_book:", "contract-guide")],
+}
+# AMANAH_START_PAGE is only used by the automated tests to open a specific page.
+start_page = os.getenv("AMANAH_START_PAGE", "dashboard")
+navigation = st.navigation({
+    section: [st.Page(fn, title=title, icon=icon, url_path=url, default=(url == start_page))
+              for title, fn, icon, url in items]
+    for section, items in PAGES.items()
+})
+
+with st.sidebar:
+    with st.popover("Reset demo data", icon=":material/restart_alt:"):
+        st.write("Deletes **everything** (including your own entries, reviews and AI drafts) "
+                 "and reloads the 3 fictional demo companies.")
+        if st.button("Yes, reset", type="primary"):
+            reset()
+            st.rerun()
+    st.caption("**AMANAH Lite** · independent portfolio prototype · fictional data only · "
+               "not affiliated with any bank or financial institution. "
+               "Decision support only: no approvals, scores or Shariah rulings.")
+
+navigation.run()

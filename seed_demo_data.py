@@ -87,6 +87,18 @@ DEMO = [
 ]
 
 
+def reset(db_path=None) -> None:
+    """Delete ALL data (companies, applications, statements, projections, reviews, AI logs) and reload the demo."""
+    init_db(db_path)
+    with closing(get_connection(db_path)) as conn:
+        with conn:
+            for table in ("ai_logs", "flag_reviews", "projections", "financial_statements",
+                          "financing_applications", "companies"):
+                conn.execute(f"DELETE FROM {table}")
+            conn.execute("DELETE FROM sqlite_sequence")  # restart ids at 1
+    seed(db_path)
+
+
 def seed(db_path=None) -> bool:
     """Returns True if demo data was loaded, False if the database already had data."""
     init_db(db_path)

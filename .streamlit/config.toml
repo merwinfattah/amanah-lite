@@ -1,0 +1,14 @@
+# Theme for AMANAH Lite (local and Streamlit Community Cloud)
+[theme]
+base = "light"
+primaryColor = "#0f7b4f"            # green: buttons, selected items, focus
+
+[theme.sidebar]
+backgroundColor = "#0b4d33"         # deep green sidebar
+secondaryBackgroundColor = "#13603f"
+textColor = "#f2faf6"
+primaryColor = "#8fe0b8"            # highlight for the active menu item
+borderColor = "#2a7a57"
+
+[client]
+toolbarMode = "minimal"             # hides the developer "Deploy" menu for visitors
